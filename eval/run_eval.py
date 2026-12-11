@@ -10,8 +10,12 @@ Outputs: experiments/eval_retrieval.json, eval_answers.json, eval_per_query.csv
 Only queries with status "verified" (or no status field) are used.
 
 Metrics
-  Retrieval (per strategy, per query type):
-    hit@k   - at least one gold evidence passage in the top k
+  Retrieval (per strategy, per query type), each in two variants:
+    strict  - only the annotated gold passage counts as relevant
+    answer  - any passage from the same company's filings that states the answer value counts
+              (the same figure appears in several filings: prior-year columns, press releases,
+              XBRL facts; strict judgments therefore UNDER-estimate retrieval quality)
+    hit@k   - at least one relevant passage in the top k
     MRR     - 1 / rank of the first relevant passage (rewards ranking it high)
     nDCG@k  - graded ranking quality, normalised to the ideal ranking
     evidence_recall@k - share of the gold evidence items found (matters for multi-doc questions)
@@ -37,7 +41,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "eval"))
-from common import answer_text, is_relevant, load_queries, numbers_in, ranking_metrics, token_f1  # noqa: E402
+from common import (answer_text, is_answer_bearing, is_relevant, load_queries, numbers_in,  # noqa: E402
+                    ranking_metrics, token_f1)
 
 EXP = ROOT / "experiments"
 
@@ -47,27 +52,44 @@ def mean(xs):
     return round(st.mean(xs), 4) if xs else None
 
 
-def eval_retrieval(engine, queries, k=10):
+def eval_retrieval(inv, queries, k=10):
+    from investigator.reasoning.decompose import decompose
     from investigator.retrieval.engine import STRATEGIES
+    engine = inv.engine
     out, rows = {}, []
-    for s in STRATEGIES:
+    for s in STRATEGIES + ["auto+decomposition"]:
         per_type, lat = defaultdict(list), []
         for q in queries:
             if not q["evidence"]:
                 continue                                        # unanswerable: no gold passages
             t = time.time()
-            hits, _ = engine.search(q["query"], s, k)
+            if s == "auto+decomposition":                       # what the full pipeline retrieves (Part D)
+                hits, _ = inv._retrieve(decompose(q["query"]), "auto", k)
+            else:
+                hits, _ = engine.search(q["query"], s, k)
             lat.append((time.time() - t) * 1000)
-            rels = [is_relevant(h["text"], q["evidence"]) for h in hits]
-            m = ranking_metrics(rels, len(q["evidence"]), k)
-            found = sum(any(is_relevant(h["text"], [ev]) for h in hits) for ev in q["evidence"])
-            m["evidence_recall"] = found / len(q["evidence"])
+            strict = [is_relevant(h["text"], q["evidence"]) for h in hits]
+            lenient = [is_answer_bearing(h["text"], h.get("ticker"), q["evidence"], q["reference_answer"]) for h in hits]
+            m = {f"strict_{k_}": v for k_, v in ranking_metrics(strict, len(q["evidence"]), k).items()}
+            m |= {f"answer_{k_}": v for k_, v in ranking_metrics(lenient, len(q["evidence"]), k).items()}
+            m["strict_evidence_recall"] = sum(any(is_relevant(h["text"], [ev]) for h in hits)
+                                              for ev in q["evidence"]) / len(q["evidence"])
+            m["answer_evidence_recall"] = sum(any(is_answer_bearing(h["text"], h.get("ticker"), [ev], q["reference_answer"])
+                                                  for h in hits) for ev in q["evidence"]) / len(q["evidence"])
             per_type[q["type"]].append(m)
             per_type["ALL"].append(m)
             rows.append({"strategy": s, "id": q["id"], "type": q["type"], **m})
         out[s] = {t: {m: mean([x[m] for x in ms]) for m in ms[0]} | {"n": len(ms)} for t, ms in per_type.items()}
         out[s]["ALL"]["latency_ms_median"] = round(st.median(lat), 1) if lat else None
-        print(f"{s:9} " + "  ".join(f"{m}={v}" for m, v in out[s]["ALL"].items()))
+        a_ = out[s]["ALL"]
+        print(f"{s:19} strict: hit@{k}={a_[f'strict_hit@{k}']:.3f} mrr={a_['strict_mrr']:.3f} | "
+              f"answer-bearing: hit@{k}={a_[f'answer_hit@{k}']:.3f} mrr={a_['answer_mrr']:.3f} "
+              f"ev_recall={a_['answer_evidence_recall']:.3f} | {a_['latency_ms_median']} ms")
+    print("\nanswer-bearing hit@10 by question type:")
+    types = sorted({t for s in out for t in out[s]} - {"ALL"})
+    print(f"{'':19} " + " ".join(f"{t:>13}" for t in types))
+    for s in out:
+        print(f"{s:19} " + " ".join(f"{(out[s].get(t) or {}).get(f'answer_hit@{k}', 0) or 0:13.3f}" for t in types))
     return out, rows
 
 
@@ -139,7 +161,7 @@ def main():
     inv = Investigator()
 
     if args.retrieval or not args.answers:
-        res, r = eval_retrieval(inv.engine, queries, args.k)
+        res, r = eval_retrieval(inv, queries, args.k)
         rows += r
         (EXP / "eval_retrieval.json").write_text(json.dumps(res, indent=2))
 
