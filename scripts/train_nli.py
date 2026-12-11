@@ -26,7 +26,9 @@ Baselines on the same test set:
 Usage:
   python scripts/train_nli.py                       # 20k examples, 1 epoch (~30-60 min CPU)
   python scripts/train_nli.py --n-train 6000        # quick run (~10-15 min)
-Results -> experiments/nli_results.json, model -> models/nli-deberta-xsmall
+  python scripts/train_nli.py --model nreimers/MiniLM-L6-H384-uncased --n-train 8000 --max-len 96
+                                                    # ~5x faster model for slow laptops
+Results -> experiments/nli_results.json, model -> models/nli-finetuned
 """
 from __future__ import annotations
 
@@ -60,14 +62,14 @@ def tfidf_baseline(train, test) -> dict:
     return metrics(test["label"], clf.predict(Xt))
 
 
-def predict(model, tok, test, batch=32) -> list[int]:
+def predict(model, tok, test, batch=32, max_len=128) -> list[int]:
     import torch
     model.eval()
     preds = []
     with torch.no_grad():
         for i in range(0, len(test), batch):
             enc = tok(test["premise"][i:i + batch], test["hypothesis"][i:i + batch],
-                      truncation=True, max_length=128, padding=True, return_tensors="pt")
+                      truncation=True, max_length=max_len, padding=True, return_tensors="pt").to(model.device)
             preds += model(**enc).logits.argmax(-1).tolist()
     return preds
 
@@ -90,6 +92,8 @@ def main():
     ap.add_argument("--epochs", type=float, default=1.0)
     ap.add_argument("--lr", type=float, default=3e-5)
     ap.add_argument("--batch", type=int, default=16)
+    ap.add_argument("--max-len", type=int, default=128, help="shorter = faster; MNLI pairs are mostly < 80 tokens")
+    ap.add_argument("--threads", type=int, default=0, help="CPU threads for torch (0 = all cores)")
     ap.add_argument("--skip-reference", action="store_true")
     args = ap.parse_args()
 
@@ -98,6 +102,9 @@ def main():
     from transformers import (AutoModelForSequenceClassification, AutoTokenizer, DataCollatorWithPadding,
                               Trainer, TrainingArguments)
     torch.manual_seed(42)
+    import os
+    torch.set_num_threads(args.threads or os.cpu_count() or 4)
+    print(f"torch threads: {torch.get_num_threads()}")
 
     ds = load_dataset("nyu-mll/glue", "mnli")
     train = ds["train"].shuffle(seed=42).select(range(args.n_train))
@@ -118,13 +125,14 @@ def main():
     tok = AutoTokenizer.from_pretrained(args.model)
     model = AutoModelForSequenceClassification.from_pretrained(
         args.model, num_labels=3, id2label=dict(enumerate(LABELS)), label2id={l: i for i, l in enumerate(LABELS)})
-    enc = train.map(lambda b: tok(b["premise"], b["hypothesis"], truncation=True, max_length=128),
+    enc = train.map(lambda b: tok(b["premise"], b["hypothesis"], truncation=True, max_length=args.max_len),
                     batched=True, remove_columns=["premise", "hypothesis", "idx"])
-    out_dir = ROOT / "models" / "nli-deberta-xsmall"
+    out_dir = ROOT / "models" / "nli-finetuned"
     targs = TrainingArguments(
         output_dir=str(ROOT / "models" / "_ckpt"), per_device_train_batch_size=args.batch,
-        learning_rate=args.lr, num_train_epochs=args.epochs, warmup_ratio=0.1, weight_decay=0.01,
-        logging_steps=50, save_strategy="no", report_to=[], seed=42)
+        learning_rate=args.lr, num_train_epochs=args.epochs, weight_decay=0.01,
+        warmup_steps=int(0.1 * len(enc) / args.batch * args.epochs),  # 10% warm-up
+        logging_steps=50, save_strategy="no", report_to="none", seed=42)
     trainer = Trainer(model=model, args=targs, train_dataset=enc, data_collator=DataCollatorWithPadding(tok))
     t = time.time()
     trainer.train()

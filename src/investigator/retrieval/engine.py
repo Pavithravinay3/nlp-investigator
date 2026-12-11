@@ -22,9 +22,16 @@ from pathlib import Path
 
 from .bm25 import BM25
 from .dense import DenseRetriever
+from ..ingestion.entities import TICKER_TO_NAME
 from .router import Plan, route
 
 STRATEGIES = ["auto", "bm25", "dense", "hybrid", "graph", "temporal"]
+
+
+def _and(a: set | None, b: set | None) -> set | None:
+    if a is None:
+        return b
+    return a if b is None else a & b
 
 
 def year_of(date: str | None) -> int | None:
@@ -105,27 +112,36 @@ class RetrievalEngine:
         return out
 
     # ---------- public ----------
-    def search(self, query: str, strategy: str = "auto", k: int | None = None):
+    def _allowed_by_company(self, company: str | None):
+        tick = {v: t for t, v in TICKER_TO_NAME.items()}.get(company or "")
+        if not tick:
+            return None
+        return {cid for cid, m in self.meta.items() if m["ticker"] == tick}
+
+    def search(self, query: str, strategy: str = "auto", k: int | None = None, company: str | None = None):
+        """company: restrict to one filer's documents (used by decomposed comparison sub-questions)."""
         k = k or self.cfg["retrieval"]["top_k"]
         plan = route(query)
         pool = k * 3
+        only = self._allowed_by_company(company)
         if strategy == "bm25":
-            hits = self._bm25(query, pool)
+            hits = self._bm25(query, pool, only)
         elif strategy == "dense":
-            hits = self._dense(query, pool)
+            hits = self._dense(query, pool, only)
         elif strategy == "graph":
-            hits = self._graph(plan, pool)
+            hits = self._graph(plan, pool, only)
         elif strategy == "temporal":
-            allowed = self._allowed_by_time(plan)
+            allowed = _and(self._allowed_by_time(plan), only)
             lists = {"bm25": self._bm25(query, pool, allowed), "dense": self._dense(query, pool, allowed)}
             hits = self._rrf(lists, {}, pool)
         elif strategy == "hybrid":
-            hits = self._rrf({"bm25": self._bm25(query, pool), "dense": self._dense(query, pool)}, {}, pool)
+            hits = self._rrf({"bm25": self._bm25(query, pool, only), "dense": self._dense(query, pool, only)}, {}, pool)
         else:  # auto
             allowed = self._allowed_by_time(plan)
             if allowed is not None and not allowed:
                 plan.reasons.append(f"no documents for {sorted(plan.years)} -> time filter dropped (possible missing info)")
                 allowed = None
+            allowed = _and(allowed, only)
             lists = {"bm25": self._bm25(query, pool, allowed), "dense": self._dense(query, pool, allowed)}
             if plan.weights.get("graph", 0) > 0:
                 lists["graph"] = self._graph(plan, pool, allowed)
