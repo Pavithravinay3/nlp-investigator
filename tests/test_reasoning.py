@@ -10,8 +10,8 @@ from investigator.reasoning.verify import _numbers_ok  # noqa: E402
 
 def test_decompose_companies_and_years():
     subs = [s.text for s in decompose("Did NVIDIA or AMD grow revenue faster between fiscal 2024 and 2025?")]
-    assert subs == ["Did NVIDIA grow revenue faster in fiscal 2024?", "Did NVIDIA grow revenue faster in fiscal 2025?",
-                    "Did AMD grow revenue faster in fiscal 2024?", "Did AMD grow revenue faster in fiscal 2025?"]
+    assert subs == ["Did NVIDIA grow revenue in fiscal 2024?", "Did NVIDIA grow revenue in fiscal 2025?",
+                    "Did AMD grow revenue in fiscal 2024?", "Did AMD grow revenue in fiscal 2025?"]
 
 
 def test_decompose_comparison_tail():

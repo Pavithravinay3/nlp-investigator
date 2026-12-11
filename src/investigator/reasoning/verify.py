@@ -9,6 +9,10 @@ NOT "ask the LLM if it is right". Three independent checks per claim:
                        unsupported   otherwise
   3. Number check    - every number in the claim must appear in the cited evidence
                        (catches hallucinated figures that NLI models often miss).
+  4. Year check      - every year in the claim must appear in the cited evidence or be the
+                       period of the cited filing (catches "fiscal 2023" vs "fiscal 2025" swaps).
+  5. Entity check    - every company named in the claim must appear in the cited evidence or be
+                       the company that filed it (catches "AMD" <-> "Intel" swaps).
 Answer-level decision:
   * coverage: every sub-question needs >= 1 supported claim, else it is reported as missing
   * supported_ratio < min_supported_claim_ratio  -> RETRY (more evidence), then ABSTAIN
@@ -21,8 +25,26 @@ from __future__ import annotations
 
 import re
 
+from ..ingestion.entities import ALIASES, TICKER_TO_NAME
 from ..retrieval.bm25 import tokenize
 from .contradictions import _numbers
+
+YEAR = re.compile(r"\b(20[0-4]\d)\b")
+
+
+def _companies(text: str) -> set[str]:
+    low = text.lower()
+    return {canon for alias, canon in ALIASES.items() if re.search(rf"\b{re.escape(alias)}\b", low)}
+
+
+def _years_ok(claim: str, texts: list[str], periods: set[str] = frozenset()) -> bool:
+    ev_years = {y for t in texts for y in YEAR.findall(t)} | set(periods)
+    return all(y in ev_years for y in YEAR.findall(claim))
+
+
+def _entities_ok(claim: str, texts: list[str], filers: set[str] = frozenset()) -> bool:
+    ev = {c for t in texts for c in _companies(t)} | set(filers)
+    return _companies(claim) <= ev
 
 SENT = re.compile(r"(?<=[.!?])\s+")
 
@@ -54,7 +76,12 @@ def verify(answer: dict, evidence: list[dict], subqueries, nli=None, threshold: 
                 r.update(status="unsupported", reason="no valid citation", entail=0.0)
                 results.append(r)
                 continue
+            cited_ev = [evidence[i] for i in idx if 0 <= i < len(evidence)]
+            periods = {str(e.get("report_date") or "")[:4] for e in cited_ev}
+            filers = {TICKER_TO_NAME.get(e.get("ticker") or "", "") for e in cited_ev}
             r["numbers_ok"] = _numbers_ok(item["claim"], cited)
+            r["years_ok"] = _years_ok(item["claim"], cited, periods)
+            r["entities_ok"] = _entities_ok(item["claim"], cited, filers)
             premises = _best_sentences(item["claim"], cited)
             if nli is not None and premises:
                 probs = nli.predict([(p, item["claim"]) for p in premises]
@@ -72,6 +99,10 @@ def verify(answer: dict, evidence: list[dict], subqueries, nli=None, threshold: 
                 r.update(status="contradicted", reason="evidence contradicts the claim")
             elif not r["numbers_ok"]:
                 r.update(status="unsupported", reason="a number in the claim is not in the cited evidence")
+            elif not r["years_ok"]:
+                r.update(status="unsupported", reason="a year in the claim does not match the cited evidence")
+            elif not r["entities_ok"]:
+                r.update(status="unsupported", reason="a company in the claim is not in the cited evidence")
             elif ent >= thr:
                 r.update(status="supported", reason="entailed by cited evidence")
             else:

@@ -81,7 +81,9 @@ class RetrievalEngine:
     def _allowed_by_time(self, plan: Plan):
         if not plan.years:
             return None
-        return {cid for cid, m in self.meta.items() if year_of(m["report_date"]) in plan.years}
+        # undated documents (XBRL facts, uploads) are kept: their text carries its own periods
+        return {cid for cid, m in self.meta.items()
+                if m["report_date"] is None or year_of(m["report_date"]) in plan.years}
 
     # ---------- fusion ----------
     def _rrf(self, ranked_lists: dict, weights: dict, k: int):

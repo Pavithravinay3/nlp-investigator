@@ -72,6 +72,11 @@ def decompose(query: str, llm=None) -> list[SubQuery]:
         for c in comps:
             for y in yrs:
                 text = _strip_others(clause, c, companies) if c and len(companies) > 1 else clause
+                if c and len(companies) > 1:
+                    # a single-company sub-question has nothing to compare: drop comparative words so
+                    # retrieval looks for the underlying fact ("revenue fiscal 2025"), not for "faster"
+                    text = re.sub(r"\s*\b(faster|slower|more|less|better|worse|higher|lower|the most|the least)\b", "", text, flags=re.I)
+                    text = re.sub(r"\s{2,}", " ", text).strip()
                 if c and c.lower() not in text.lower():
                     text = f"{c}: {text}"
                 if y and len(yrs) > 1:
