@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.ipynb_checkpoints/
+.DS_Store
+
+# large/derived artefacts (regenerate with scripts)
+data/raw/html/
+data/raw/json/
+data/processed/
+models/
+indexes/
+*.faiss
+
+# keep the manifest so the dataset is reproducible
+!data/raw/manifest.jsonl

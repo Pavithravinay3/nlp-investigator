@@ -1,0 +1,38 @@
+# Central configuration. Part G experiments vary these values;
+# the final values must be justified with measured results in docs/REPORT.md.
+
+data:
+  raw_dir: data/raw
+  processed_dir: data/processed
+  manifest: data/raw/manifest.jsonl
+
+chunking:
+  chunk_size_tokens: 384        # Part G: try 128 / 256 / 384 / 512
+  overlap_tokens: 64
+
+dedup:
+  minhash_num_perm: 128
+  near_duplicate_jaccard: 0.85  # justify via a small labelled sample
+
+retrieval:
+  top_k: 10                     # Part G: try 3 / 5 / 10 / 20
+  bm25_k1: 1.5
+  bm25_b: 0.75
+  embedding_model: sentence-transformers/all-MiniLM-L6-v2   # Part G: vs. bge-small-en-v1.5, e5-small-v2
+  faiss_index: flat             # Part G: flat (exact) vs. hnsw (approximate)
+  rrf_k: 60                     # Reciprocal Rank Fusion constant
+
+nli:
+  base_model: microsoft/deberta-v3-small     # fine-tuned in Part C
+  finetuned_path: models/nli-deberta-small
+  entail_threshold: 0.6
+
+generation:
+  backend: ollama
+  model: qwen2.5:3b-instruct    # Part G: compare 1.5b / 3b / 7b
+  max_context_tokens: 3000
+  temperature: 0.0
+
+verification:
+  max_extra_retrieval_rounds: 1
+  min_supported_claim_ratio: 0.7   # below -> retrieve again, then abstain

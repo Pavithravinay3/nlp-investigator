@@ -1,0 +1,153 @@
+"""
+Part C: fine-tune a task-specific transformer for Natural Language Inference (NLI)
+and compare it with baselines.
+
+Why NLI is the component worth training:
+  The SAME model is reused in three places, so one training run powers three requirements:
+    * Part C  -> NLI / contradiction detection as a transformer task
+    * Part E  -> "do these two statements contradict each other?"
+    * Part F  -> "is this generated claim entailed by the evidence?" (verification)
+
+Model: microsoft/deberta-v3-xsmall (22M backbone parameters).
+  * Cross-encoder: premise and hypothesis are read TOGETHER ("[CLS] premise [SEP] hypothesis"),
+    so attention can compare words across both sentences -> much better than comparing two
+    separate embeddings for entailment.
+  * DeBERTa-v3 (disentangled attention: content and position encoded separately) is among the
+    strongest small encoders on NLI; "xsmall" trains on a laptop CPU.
+Data: MNLI (GLUE), a subset for time. Labels: 0 entailment, 1 neutral, 2 contradiction.
+Test set = MNLI validation_matched sample: never used for training or tuning.
+
+Baselines on the same test set:
+  1. majority class
+  2. TF-IDF + logistic regression (no transformer)
+  3. reference: an already fine-tuned public NLI model of the same size
+     (cross-encoder/nli-deberta-v3-xsmall) -> shows how close our budget training gets.
+
+Usage:
+  python scripts/train_nli.py                       # 20k examples, 1 epoch (~30-60 min CPU)
+  python scripts/train_nli.py --n-train 6000        # quick run (~10-15 min)
+Results -> experiments/nli_results.json, model -> models/nli-deberta-xsmall
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+LABELS = ["entailment", "neutral", "contradiction"]
+
+
+def metrics(y_true, y_pred) -> dict:
+    from sklearn.metrics import accuracy_score, f1_score
+    return {"accuracy": round(float(accuracy_score(y_true, y_pred)), 4),
+            "macro_f1": round(float(f1_score(y_true, y_pred, average="macro")), 4),
+            "contradiction_f1": round(float(f1_score(y_true, y_pred, labels=[2], average="macro")), 4)}
+
+
+def tfidf_baseline(train, test) -> dict:
+    from scipy.sparse import hstack
+    from sklearn.feature_extraction.text import TfidfVectorizer
+    from sklearn.linear_model import LogisticRegression
+    vp = TfidfVectorizer(ngram_range=(1, 2), min_df=2, sublinear_tf=True)
+    vh = TfidfVectorizer(ngram_range=(1, 2), min_df=2, sublinear_tf=True)
+    X = hstack([vp.fit_transform(train["premise"]), vh.fit_transform(train["hypothesis"])])
+    Xt = hstack([vp.transform(test["premise"]), vh.transform(test["hypothesis"])])
+    clf = LogisticRegression(max_iter=2000).fit(X, train["label"])
+    return metrics(test["label"], clf.predict(Xt))
+
+
+def predict(model, tok, test, batch=32) -> list[int]:
+    import torch
+    model.eval()
+    preds = []
+    with torch.no_grad():
+        for i in range(0, len(test), batch):
+            enc = tok(test["premise"][i:i + batch], test["hypothesis"][i:i + batch],
+                      truncation=True, max_length=128, padding=True, return_tensors="pt")
+            preds += model(**enc).logits.argmax(-1).tolist()
+    return preds
+
+
+def reference_model(test, name="cross-encoder/nli-deberta-v3-xsmall") -> dict:
+    from transformers import AutoModelForSequenceClassification, AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(name)
+    model = AutoModelForSequenceClassification.from_pretrained(name)
+    # map that model's own label order to ours by NAME (orders differ between models!)
+    id2label = {i: l.lower() for i, l in model.config.id2label.items()}
+    raw = predict(model, tok, test)
+    return metrics(test["label"], [LABELS.index(id2label[p]) for p in raw])
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", default="microsoft/deberta-v3-xsmall")
+    ap.add_argument("--n-train", type=int, default=20000)
+    ap.add_argument("--n-test", type=int, default=2000)
+    ap.add_argument("--epochs", type=float, default=1.0)
+    ap.add_argument("--lr", type=float, default=3e-5)
+    ap.add_argument("--batch", type=int, default=16)
+    ap.add_argument("--skip-reference", action="store_true")
+    args = ap.parse_args()
+
+    import torch
+    from datasets import load_dataset
+    from transformers import (AutoModelForSequenceClassification, AutoTokenizer, DataCollatorWithPadding,
+                              Trainer, TrainingArguments)
+    torch.manual_seed(42)
+
+    ds = load_dataset("nyu-mll/glue", "mnli")
+    train = ds["train"].shuffle(seed=42).select(range(args.n_train))
+    test = ds["validation_matched"].shuffle(seed=42).select(range(args.n_test))
+    train_d = {c: train[c] for c in ("premise", "hypothesis", "label")}
+    test_d = {c: test[c] for c in ("premise", "hypothesis", "label")}
+    results = {"config": vars(args), "test_set": f"MNLI validation_matched, {args.n_test} random examples (seed 42)"}
+
+    # ---- baselines ----
+    majority = int(np.bincount(train_d["label"]).argmax())
+    results["baseline_majority"] = metrics(test_d["label"], [majority] * len(test_d["label"]))
+    t = time.time()
+    results["baseline_tfidf_logreg"] = tfidf_baseline(train_d, test_d)
+    results["baseline_tfidf_logreg"]["train_seconds"] = round(time.time() - t, 1)
+    print("Baselines:", results["baseline_majority"], results["baseline_tfidf_logreg"])
+
+    # ---- fine-tuning ----
+    tok = AutoTokenizer.from_pretrained(args.model)
+    model = AutoModelForSequenceClassification.from_pretrained(
+        args.model, num_labels=3, id2label=dict(enumerate(LABELS)), label2id={l: i for i, l in enumerate(LABELS)})
+    enc = train.map(lambda b: tok(b["premise"], b["hypothesis"], truncation=True, max_length=128),
+                    batched=True, remove_columns=["premise", "hypothesis", "idx"])
+    out_dir = ROOT / "models" / "nli-deberta-xsmall"
+    targs = TrainingArguments(
+        output_dir=str(ROOT / "models" / "_ckpt"), per_device_train_batch_size=args.batch,
+        learning_rate=args.lr, num_train_epochs=args.epochs, warmup_ratio=0.1, weight_decay=0.01,
+        logging_steps=50, save_strategy="no", report_to=[], seed=42)
+    trainer = Trainer(model=model, args=targs, train_dataset=enc, data_collator=DataCollatorWithPadding(tok))
+    t = time.time()
+    trainer.train()
+    train_s = time.time() - t
+    model.save_pretrained(out_dir)
+    tok.save_pretrained(out_dir)
+
+    t = time.time()
+    preds = predict(model, tok, test_d)
+    results["finetuned"] = {**metrics(test_d["label"], preds), "train_seconds": round(train_s, 1),
+                            "test_ms_per_example": round((time.time() - t) * 1000 / len(preds), 2),
+                            "params_millions": round(sum(p.numel() for p in model.parameters()) / 1e6, 1)}
+    print("Fine-tuned:", results["finetuned"])
+
+    if not args.skip_reference:
+        results["reference_public_nli_model"] = reference_model(test_d)
+        print("Reference:", results["reference_public_nli_model"])
+
+    out = ROOT / "experiments" / "nli_results.json"
+    out.parent.mkdir(exist_ok=True)
+    out.write_text(json.dumps(results, indent=2))
+    print(f"Saved {out} and model to {out_dir}")
+
+
+if __name__ == "__main__":
+    main()

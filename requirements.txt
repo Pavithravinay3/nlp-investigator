@@ -1,0 +1,31 @@
+# --- data & ingestion ---
+requests>=2.31
+beautifulsoup4>=4.12
+lxml>=5.0
+pymupdf>=1.24
+pandas>=2.1
+pyyaml>=6.0
+tqdm>=4.66
+datasketch>=1.6            # MinHash / LSH for near-duplicate detection
+spacy>=3.7                 # NER baseline; then: python -m spacy download en_core_web_sm
+
+# --- retrieval ---
+numpy>=1.26
+scikit-learn>=1.4
+rank-bm25>=0.2.2           # ONLY used as a reference to test our from-scratch BM25
+sentence-transformers>=3.0
+faiss-cpu>=1.8
+
+# --- transformers / fine-tuning ---
+torch>=2.2
+transformers>=4.44
+datasets>=2.20
+peft>=0.12
+accelerate>=0.33
+evaluate>=0.4
+
+# --- generation (local LLM via Ollama, optional) ---
+ollama>=0.3
+
+# --- app ---
+streamlit>=1.37
