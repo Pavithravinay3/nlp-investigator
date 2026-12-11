@@ -68,7 +68,7 @@ def predict(model, tok, test, batch=32, max_len=128) -> list[int]:
     model.eval()
     preds = []
     with torch.no_grad():
-        for i in range(0, len(test), batch):
+        for i in range(0, len(test["premise"]), batch):
             enc = tok(test["premise"][i:i + batch], test["hypothesis"][i:i + batch],
                       truncation=True, max_length=max_len, padding=True, return_tensors="pt").to(model.device)
             preds += model(**enc).logits.argmax(-1).tolist()
@@ -99,6 +99,8 @@ def main():
     ap.add_argument("--max-len", type=int, default=128, help="shorter = faster; MNLI pairs are mostly < 80 tokens")
     ap.add_argument("--threads", type=int, default=0, help="CPU threads for torch (0 = all cores)")
     ap.add_argument("--skip-reference", action="store_true")
+    ap.add_argument("--eval-only", action="store_true", help="score the already saved model, no training")
+    ap.add_argument("--train-seconds", type=float, default=None, help="with --eval-only: training time from the log")
     args = ap.parse_args()
 
     import torch
@@ -113,8 +115,9 @@ def main():
     ds = load_dataset("nyu-mll/glue", "mnli")
     train = ds["train"].shuffle(seed=42).select(range(args.n_train))
     test = ds["validation_matched"].shuffle(seed=42).select(range(args.n_test))
-    train_d = {c: train[c] for c in ("premise", "hypothesis", "label")}
-    test_d = {c: test[c] for c in ("premise", "hypothesis", "label")}
+    # plain Python lists (newer `datasets` versions return lazy Column objects)
+    train_d = {c: list(train[c]) for c in ("premise", "hypothesis", "label")}
+    test_d = {c: list(test[c]) for c in ("premise", "hypothesis", "label")}
     results = {"config": vars(args), "test_set": f"MNLI validation_matched, {args.n_test} random examples (seed 42)"}
 
     # ---- baselines ----
@@ -126,28 +129,36 @@ def main():
     print("Baselines:", results["baseline_majority"], results["baseline_tfidf_logreg"])
 
     # ---- fine-tuning ----
-    tok = AutoTokenizer.from_pretrained(args.model)
-    model = AutoModelForSequenceClassification.from_pretrained(
-        args.model, num_labels=3, id2label=dict(enumerate(LABELS)), label2id={l: i for i, l in enumerate(LABELS)})
-    enc = train.map(lambda b: tok(b["premise"], b["hypothesis"], truncation=True, max_length=args.max_len),
-                    batched=True, remove_columns=["premise", "hypothesis", "idx"])
     out_dir = ROOT / "models" / "nli-finetuned"
-    targs = TrainingArguments(
-        output_dir=str(ROOT / "models" / "_ckpt"), per_device_train_batch_size=args.batch,
-        learning_rate=args.lr, num_train_epochs=args.epochs, weight_decay=0.01,
-        warmup_steps=int(0.1 * len(enc) / args.batch * args.epochs),  # 10% warm-up
-        logging_steps=50, save_strategy="no", report_to="none", seed=42,
-        fp16=torch.cuda.is_available())                 # mixed precision on GPU: ~2x faster
-    trainer = Trainer(model=model, args=targs, train_dataset=enc, data_collator=DataCollatorWithPadding(tok))
-    t = time.time()
-    trainer.train()
-    train_s = time.time() - t
-    model.save_pretrained(out_dir)
-    tok.save_pretrained(out_dir)
+    if args.eval_only:
+        tok = AutoTokenizer.from_pretrained(out_dir)
+        model = AutoModelForSequenceClassification.from_pretrained(out_dir)
+        if torch.cuda.is_available():
+            model = model.cuda()
+        train_s = args.train_seconds
+    else:
+        tok = AutoTokenizer.from_pretrained(args.model)
+        model = AutoModelForSequenceClassification.from_pretrained(
+            args.model, num_labels=3, id2label=dict(enumerate(LABELS)), label2id={l: i for i, l in enumerate(LABELS)})
+        enc = train.map(lambda b: tok(b["premise"], b["hypothesis"], truncation=True, max_length=args.max_len),
+                        batched=True, remove_columns=["premise", "hypothesis", "idx"])
+        targs = TrainingArguments(
+            output_dir=str(ROOT / "models" / "_ckpt"), per_device_train_batch_size=args.batch,
+            learning_rate=args.lr, num_train_epochs=args.epochs, weight_decay=0.01,
+            warmup_steps=int(0.1 * len(enc) / args.batch * args.epochs),  # 10% warm-up
+            logging_steps=50, save_strategy="no", report_to="none", seed=42,
+            fp16=torch.cuda.is_available())                 # mixed precision on GPU: ~2x faster
+        trainer = Trainer(model=model, args=targs, train_dataset=enc, data_collator=DataCollatorWithPadding(tok))
+        t = time.time()
+        trainer.train()
+        train_s = time.time() - t
+        model.save_pretrained(out_dir)
+        tok.save_pretrained(out_dir)
 
     t = time.time()
     preds = predict(model, tok, test_d)
-    results["finetuned"] = {**metrics(test_d["label"], preds), "train_seconds": round(train_s, 1),
+    results["finetuned"] = {**metrics(test_d["label"], preds), "train_seconds": round(train_s, 1) if train_s else None,
+                            "device": "cuda" if torch.cuda.is_available() else "cpu",
                             "test_ms_per_example": round((time.time() - t) * 1000 / len(preds), 2),
                             "params_millions": round(sum(p.numel() for p in model.parameters()) / 1e6, 1)}
     print("Fine-tuned:", results["finetuned"])
