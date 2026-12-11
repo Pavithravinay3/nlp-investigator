@@ -41,6 +41,12 @@ METRICS = {
     "headcount": r"\bemployees\b|\bheadcount\b",
 }
 METRIC_RES = {k: re.compile(v, re.I) for k, v in METRICS.items()}
+# phrases that contain a metric word but are a DIFFERENT quantity
+METRIC_EXCLUDE = {
+    "revenue": re.compile(r"\b(deferred|unearned|cost of|remaining performance|recognized over|"
+                          r"revenue from contracts|percent(age)? of (total )?revenue|% of (total )?revenue)\b", re.I),
+}
+COMPARISON_YEAR_RE = re.compile(r"\b(?:compared (?:to|with)|from|versus|vs\.?|prior year|a year ago)\b(?:[^.;]|\.(?=\d)){0,80}?\b(20[0-4]\d)\b", re.I)
 SCOPE_RE = re.compile(r"\b(data cent(er|re)|gaming|professional visualization|automotive|client|server|"
                       r"embedded|foundry|cloud|intelligent cloud|productivity|personal computing|iphone|mac|ipad|"
                       r"services|wearables|segment|americas|europe|china|greater china|japan)\b", re.I)
@@ -80,9 +86,15 @@ def _period(s: str, report_date: str | None, form: str | None) -> str | None:
     """Period = granularity + time. 'FY2025' (annual) is never equal to '2025-Q1'/'quarter ending 2025-04'.
     Uses the sentence first, then the filing (10-K -> annual, 10-Q -> quarter)."""
     fy = FISCAL_RE.search(s)
-    years = YEAR_RE.findall(s)
+    comparison = set(COMPARISON_YEAR_RE.findall(s))          # "... compared to $3.6B in 2024" -> 2024 is NOT the period
+    years = [y for y in YEAR_RE.findall(s) if y not in comparison]
     q = QUARTER_RE.search(s)
-    year = (fy.group(1) or fy.group(2)) if fy else (years[0] if years else (report_date or "")[:4] or None)
+    if fy and (fy.group(1) or "") not in comparison:
+        year = fy.group(1) or fy.group(2)
+    elif years:
+        year = max(years)                                     # statements report the newest period first
+    else:
+        year = (report_date or "")[:4] or None
     if q:
         n = q.group(1) or ["first", "second", "third", "fourth"].index(q.group(2).lower()) + 1
         return f"{year}-Q{n}"
@@ -101,10 +113,10 @@ def extract_claims(evidence: list[dict]) -> list[Claim]:
             if len(s) > 400 or not re.search(r"\d", s):
                 continue
             nums = _numbers(s)
-            if not nums:
+            if not nums or len(nums) > 6:           # >6 numbers = a flattened table row, not a statement
                 continue
             for metric, rx in METRIC_RES.items():
-                if rx.search(s):
+                if rx.search(s) and not (metric in METRIC_EXCLUDE and METRIC_EXCLUDE[metric].search(s)):
                     named = [canonical(w) for w in re.findall(r"\b[A-Z][A-Za-z]+\b", s)]
                     named = [n for n in named if n]
                     scope = ", ".join(sorted({m.group(0).lower() for m in SCOPE_RE.finditer(s)})) or "total"
@@ -144,9 +156,10 @@ def find_conflicts(evidence: list[dict], nli=None, threshold: float = 0.6, max_p
         if not (nli_contra or numbers_differ):
             continue
         label = classify_pair(a, b)
-        # Different numbers for different companies/periods are normal, not worth showing,
-        # unless the NLI model thinks the sentences contradict (= they LOOK conflicting).
-        if label != "genuine_contradiction" and nli is not None and not nli_contra:
+        # With an NLI model, a pair is only reported if the model also sees a contradiction:
+        # different numbers alone often describe different things (customer share vs contract revenue).
+        # Without a model (tests), the number check alone is used.
+        if nli is not None and not nli_contra:
             continue
         out.append({
             "metric": a.metric, "label": label,
