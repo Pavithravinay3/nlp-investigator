@@ -1,7 +1,7 @@
 """
 NLI wrapper used by contradiction detection (Part E) and verification (Part F).
 
-Loads OUR fine-tuned model (models/nli-deberta-xsmall, from scripts/train_nli.py) if it exists,
+Loads OUR fine-tuned model (models/nli-finetuned, from scripts/train_nli.py) if it exists,
 otherwise the public reference model of the same size. Which one is used is reported in the
 app and in the results, so the effect of fine-tuning can be compared (ablation).
 
@@ -14,7 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 FINETUNED = ROOT / "models" / "nli-finetuned"
-REFERENCE = "cross-encoder/nli-deberta-v3-xsmall"
+REFERENCE = "cross-encoder/nli-distilroberta-base"
 
 
 class NLIModel:

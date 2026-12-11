@@ -8,26 +8,27 @@ Why NLI is the component worth training:
     * Part E  -> "do these two statements contradict each other?"
     * Part F  -> "is this generated claim entailed by the evidence?" (verification)
 
-Model: microsoft/deberta-v3-xsmall (22M backbone parameters).
-  * Cross-encoder: premise and hypothesis are read TOGETHER ("[CLS] premise [SEP] hypothesis"),
-    so attention can compare words across both sentences -> much better than comparing two
+Model: distilroberta-base (82M parameters, 6 layers distilled from RoBERTa-base).
+  * Cross-encoder: premise and hypothesis are read TOGETHER ("<s> premise </s></s> hypothesis </s>"),
+    so self-attention can compare words across both sentences -> much better than comparing two
     separate embeddings for entailment.
-  * DeBERTa-v3 (disentangled attention: content and position encoded separately) is among the
-    strongest small encoders on NLI; "xsmall" trains on a laptop CPU.
+  * Distilled = half the layers of RoBERTa-base, ~2x faster, keeps ~95% of its accuracy:
+    small enough for CPU inference in the app, strong enough for NLI.
+  * Trained on a Colab T4 GPU (training on the laptop CPU was measured as far too slow);
+    inference runs on the laptop CPU. (DeBERTa-v3-xsmall was tried first but its tokenizer
+    fails with the current transformers release.)
 Data: MNLI (GLUE), a subset for time. Labels: 0 entailment, 1 neutral, 2 contradiction.
 Test set = MNLI validation_matched sample: never used for training or tuning.
 
 Baselines on the same test set:
   1. majority class
   2. TF-IDF + logistic regression (no transformer)
-  3. reference: an already fine-tuned public NLI model of the same size
-     (cross-encoder/nli-deberta-v3-xsmall) -> shows how close our budget training gets.
+  3. reference: the SAME architecture fully trained by others on all of SNLI + MNLI (~940k pairs)
+     (cross-encoder/nli-distilroberta-base) -> shows how close our 20k-example budget training gets.
 
 Usage:
-  python scripts/train_nli.py                       # 20k examples, 1 epoch (~30-60 min CPU)
-  python scripts/train_nli.py --n-train 6000        # quick run (~10-15 min)
-  python scripts/train_nli.py --model nreimers/MiniLM-L6-H384-uncased --n-train 8000 --max-len 96
-                                                    # ~5x faster model for slow laptops
+  python scripts/train_nli.py                       # 20k examples, 1 epoch (~5 min on a Colab T4 GPU)
+  python scripts/train_nli.py --n-train 6000        # quick run
 Results -> experiments/nli_results.json, model -> models/nli-finetuned
 """
 from __future__ import annotations
@@ -74,10 +75,13 @@ def predict(model, tok, test, batch=32, max_len=128) -> list[int]:
     return preds
 
 
-def reference_model(test, name="cross-encoder/nli-deberta-v3-xsmall") -> dict:
+def reference_model(test, name="cross-encoder/nli-distilroberta-base") -> dict:
+    import torch
     from transformers import AutoModelForSequenceClassification, AutoTokenizer
     tok = AutoTokenizer.from_pretrained(name)
     model = AutoModelForSequenceClassification.from_pretrained(name)
+    if torch.cuda.is_available():
+        model = model.cuda()
     # map that model's own label order to ours by NAME (orders differ between models!)
     id2label = {i: l.lower() for i, l in model.config.id2label.items()}
     raw = predict(model, tok, test)
@@ -86,7 +90,7 @@ def reference_model(test, name="cross-encoder/nli-deberta-v3-xsmall") -> dict:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="microsoft/deberta-v3-xsmall")
+    ap.add_argument("--model", default="distilroberta-base")
     ap.add_argument("--n-train", type=int, default=20000)
     ap.add_argument("--n-test", type=int, default=2000)
     ap.add_argument("--epochs", type=float, default=1.0)
@@ -132,7 +136,8 @@ def main():
         output_dir=str(ROOT / "models" / "_ckpt"), per_device_train_batch_size=args.batch,
         learning_rate=args.lr, num_train_epochs=args.epochs, weight_decay=0.01,
         warmup_steps=int(0.1 * len(enc) / args.batch * args.epochs),  # 10% warm-up
-        logging_steps=50, save_strategy="no", report_to="none", seed=42)
+        logging_steps=50, save_strategy="no", report_to="none", seed=42,
+        fp16=torch.cuda.is_available())                 # mixed precision on GPU: ~2x faster
     trainer = Trainer(model=model, args=targs, train_dataset=enc, data_collator=DataCollatorWithPadding(tok))
     t = time.time()
     trainer.train()
