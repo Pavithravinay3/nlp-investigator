@@ -77,8 +77,80 @@ def fmt(v: float) -> str:
     return f"${v / 1e9:.2f} billion" if abs(v) >= 1e9 else f"${v / 1e6:,.0f} million"
 
 
+def more(db):
+    """Second batch (python eval/make_candidates.py --more): temporal + multi-hop questions for
+    net income and R&D, and comparisons of absolute values. Ids 'more###' so the first batch
+    (and its review) stays untouched. Same two-source verification as the first batch."""
+    existing = {json.loads(l)["query"] for l in (ROOT / "eval" / "candidates.jsonl").open(encoding="utf-8")}
+    vals = {}
+    for jf in sorted((ROOT / "data/raw/json").glob("*_companyfacts.json")):
+        ticker = jf.name.split("_")[0]
+        data = json.loads(jf.read_text(encoding="utf-8"))
+        for metric, concepts in CONCEPTS.items():
+            vals[(ticker, metric)] = annual_values(data, concepts)
+    cands, n = [], 0
+
+    def add(c):
+        nonlocal n
+        if c["query"] in existing:
+            return
+        n += 1
+        c["id"] = f"more{n:03d}"
+        cands.append(c)
+        existing.add(c["query"])
+
+    # temporal: every metric, every consecutive pair of years with both values in the text
+    for (ticker, metric), series in vals.items():
+        name = TICKER_TO_NAME.get(ticker, ticker)
+        ys = sorted(series)
+        for y0, y1 in zip(ys, ys[1:]):
+            if y1 < 2024:
+                continue
+            a, b = series[y0], series[y1]
+            qa, qb = find_quote(db, ticker, y0, a), find_quote(db, ticker, y1, b)
+            if not (qa and qb):
+                continue
+            add({"type": "temporal",
+                 "query": f"How did {name}'s {metric} change from fiscal {y0} to fiscal {y1}?",
+                 "reference_answer": f"From {fmt(a)} to {fmt(b)} ({(b - a) / abs(a):+.1%}).",
+                 "evidence": [{"local_path": qa[1], "quote": qa[0]}, {"local_path": qb[1], "quote": qb[0]}],
+                 "requires_multi_doc": qa[1] != qb[1], "status": "unverified",
+                 "verified_by": "XBRL values matched in 10-K text - CHECK MANUALLY"})
+
+    # multi-hop: which of two companies had the higher value (net income, R&D) in the same fiscal year
+    tick = [t for t in TICKER_TO_NAME]
+    for metric, verb in (("net income", "report higher net income"), ("research and development expense", "spend more on research and development")):
+        for i, t1 in enumerate(tick):
+            for t2 in tick[i + 1:]:
+                s1, s2 = vals.get((t1, metric), {}), vals.get((t2, metric), {})
+                for y in sorted(set(s1) & set(s2))[-1:]:
+                    q1, q2 = find_quote(db, t1, y, s1[y]), find_quote(db, t2, y, s2[y])
+                    if not (q1 and q2):
+                        continue
+                    n1, n2 = TICKER_TO_NAME[t1], TICKER_TO_NAME[t2]
+                    winner = n1 if s1[y] > s2[y] else n2
+                    add({"type": "multi_hop", "query": f"Did {n1} or {n2} {verb} in fiscal {y}?",
+                         "reference_answer": f"{winner}. {n1}: {fmt(s1[y])}; {n2}: {fmt(s2[y])}.",
+                         "evidence": [{"local_path": q1[1], "quote": q1[0]}, {"local_path": q2[1], "quote": q2[0]}],
+                         "requires_multi_doc": True, "status": "unverified",
+                         "verified_by": "XBRL values matched in 10-K text - CHECK MANUALLY"})
+
+    out = ROOT / "eval" / "candidates_more.jsonl"
+    with out.open("w", encoding="utf-8") as f:
+        for c in cands:
+            f.write(json.dumps(c, ensure_ascii=False) + "\n")
+    by = {}
+    for c in cands:
+        by[c["type"]] = by.get(c["type"], 0) + 1
+    print(f"{len(cands)} more candidates -> {out}\nby type: {by}")
+    print("Add them to your sheet (close Excel first):  python eval/review_tool.py add")
+
+
 def main():
     db = sqlite3.connect(ROOT / "data/processed/store.db")
+    if "--more" in sys.argv:
+        more(db)
+        return
     cands, n = [], 0
     vals = {}
     for jf in sorted((ROOT / "data/raw/json").glob("*_companyfacts.json")):
