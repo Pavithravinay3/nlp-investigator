@@ -4,7 +4,10 @@ Evaluation (exam section 5): retrieval metrics per strategy, answer quality, abl
   python eval/run_eval.py --retrieval            # fast: all strategies, no LLM   (~1-2 min)
   python eval/run_eval.py --answers              # full system on every query     (slow with LLM)
   python eval/run_eval.py --answers --ablation   # + without decomposition / verifier / router
-  python eval/run_eval.py --answers --limit 15   # quicker subset
+  python eval/run_eval.py --answers --limit 15   # quicker subset (first 15)
+  python eval/run_eval.py --answers --ablation --ablation-n 15
+        # full system on all queries, ablation variants on 15 type-balanced queries;
+        # the full system's scores on the same 15 are reported as "ABLATION_SUBSET" for comparison
 
 Outputs: experiments/eval_retrieval.json, eval_answers.json, eval_per_query.csv
 Only queries with status "verified" (or no status field) are used.
@@ -46,6 +49,7 @@ from common import (answer_text, is_answer_bearing, is_relevant, load_queries, n
                     ranking_metrics, reference_values, token_f1)
 
 EXP = ROOT / "experiments"
+SHOW = False
 
 
 def mean(xs):
@@ -127,18 +131,45 @@ def score_answer(q, r):
     return m
 
 
-def eval_answers(inv, queries, configs):
+def stratified(queries, n, seed=0):
+    """n questions spread evenly over question types (round-robin, deterministic)."""
+    import random
+    rnd = random.Random(seed)
+    by = defaultdict(list)
+    for q in queries:
+        by[q["type"]].append(q)
+    for v in by.values():
+        rnd.shuffle(v)
+    out = []
+    while len(out) < min(n, len(queries)):
+        for t in sorted(by):
+            if by[t] and len(out) < n:
+                out.append(by[t].pop())
+    return out
+
+
+def eval_answers(inv, queries, configs, ablation_n=0):
     results, rows = {}, []
+    subset = stratified(queries, ablation_n) if ablation_n else queries
     for name, kw in configs.items():
         per = defaultdict(list)
-        for i, q in enumerate(queries, 1):
+        qs = queries if name == "full_system" else subset
+        if name == "full_system" and ablation_n:
+            # the full system's scores on the SAME subset, for a fair comparison with the ablations
+            sub_ids = {q["id"] for q in subset}
+        for i, q in enumerate(qs, 1):
             r = inv.ask(q["query"], **kw)
             m = score_answer(q, r)
             per[q["type"]].append(m)
             per["ALL"].append(m)
+            if name == "full_system" and ablation_n and q["id"] in sub_ids:
+                per["ABLATION_SUBSET"].append(m)
             rows.append({"config": name, "id": q["id"], "type": q["type"], "query": q["query"],
                          "answer": answer_text(r)[:300], "abstained": r["abstained"], **m})
-            print(f"  [{name}] {i}/{len(queries)} {q['id']} {m}")
+            print(f"  [{name}] {i}/{len(qs)} {q['id']} {m}", flush=True)
+            if SHOW:
+                print(f"      Q: {q['query']}\n      ref: {q['reference_answer']}\n      A: {answer_text(r)[:400]}\n"
+                      f"      subqueries: {[s_['text'] for s_ in r['subqueries']]}  abstained={r['abstained']}", flush=True)
         keys = sorted({k for ms in per.values() for m in ms for k in m})
         results[name] = {t: {k: mean([m.get(k) for m in ms]) for k in keys} | {"n": len(ms)} for t, ms in per.items()}
         print(f"== {name}: {results[name]['ALL']}")
@@ -151,9 +182,18 @@ def main():
     ap.add_argument("--answers", action="store_true")
     ap.add_argument("--ablation", action="store_true")
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--ids", default="", help="comma-separated query ids to run, e.g. cand038,cand041")
+    ap.add_argument("--show", action="store_true", help="print each answer (for debugging)")
+    ap.add_argument("--ablation-n", type=int, default=0,
+                    help="run the ablation variants on a type-balanced subset of this size (full system: all queries)")
     ap.add_argument("-k", type=int, default=10)
     args = ap.parse_args()
+    global SHOW
+    SHOW = args.show
     queries = load_queries()
+    if args.ids:
+        wanted = [x.strip() for x in args.ids.split(",")]
+        queries = [q for q in queries if q["id"] in wanted]
     if args.limit:
         queries = queries[:args.limit]
     print(f"{len(queries)} evaluation queries: "
@@ -176,7 +216,7 @@ def main():
                         "no_verifier": {"use_verifier": False},
                         "no_router_hybrid": {"strategy": "hybrid"},
                         "bm25_only": {"strategy": "bm25"}}
-        res, r = eval_answers(inv, queries, configs)
+        res, r = eval_answers(inv, queries, configs, args.ablation_n)
         rows += r
         res["_models"] = {"nli": getattr(inv.nli, "name", None), "llm": getattr(inv.llm, "model", None)
                           if getattr(inv.llm, "available", False) else "extractive"}

@@ -9,6 +9,8 @@ Flow (Requirements B, D, E, F):
   2. retrieve evidence for EACH sub-question with the chosen strategy (B, D)
   3. merge + deduplicate evidence, remember which sub-question it serves
   4. detect conflicting evidence and classify it                     (E)
+  4b. numeric questions: look up each company/year figure in the structured XBRL facts and COMPUTE
+      the change / comparison (reasoning/numeric.py)                    (D)
   5. generate an answer with facts / inferences / missing / uncertainty + citations (E)
   6. verify every claim (NLI + rules + coverage)                     (F)
      -> unverified / off-topic claims are removed (faithfulness = share that survived)
@@ -16,7 +18,8 @@ Flow (Requirements B, D, E, F):
      -> if still nothing is answered: ABSTAIN
 Every step is timed (Part G runtime measurements).
 
-Switches for the ablation study: use_decomposition, use_verifier, strategy.
+Switches for the ablation study: use_decomposition (sub-questions AND numeric multi-step reasoning),
+use_verifier, strategy.
 """
 from __future__ import annotations
 
@@ -28,6 +31,7 @@ import yaml
 from .reasoning.contradictions import find_conflicts
 from .reasoning.decompose import SubQuery, decompose
 from .reasoning.generate import generate
+from .reasoning.numeric import numeric_reasoning
 from .reasoning.verify import verify
 from .retrieval.engine import RetrievalEngine
 
@@ -84,9 +88,26 @@ class Investigator:
         conflicts = find_conflicts(evidence, self.nli, self.cfg["nli"]["entail_threshold"])
         timings["contradictions"] = time.time() - t
 
+        # (D) numeric multi-step reasoning: structured lookup per company/year + computed comparison
+        num = numeric_reasoning(question, subs, self.engine.meta) if use_decomposition else None
+        if num:
+            have = {e["chunk_id"] for e in evidence}
+            for cid in num["chunks"]:
+                if cid not in have:
+                    evidence.append({**self.engine.meta[cid], "chunk_id": cid, "score": None, "also_in": [],
+                                     "subqueries": ["structured lookup (XBRL facts)"]})
+            pos = {e["chunk_id"]: f"E{i}" for i, e in enumerate(evidence, 1)}
+            for x in num["facts"] + num["inferences"]:
+                x["sources"] = [pos[c] for c in x.pop("chunk_ids")]
+
         t = time.time()
         g = self.cfg["generation"]
         answer = generate(question, subs, evidence, self.llm, g["max_context_tokens"])
+        if num:                                   # computed claims first, LLM claims after (duplicates dropped)
+            for kind in ("facts", "inferences"):
+                seen = {x["claim"] for x in num[kind]}
+                answer[kind] = num[kind] + [x for x in answer[kind] if x["claim"] not in seen]
+            answer["mode"] = answer.get("mode", "") + " + numeric reasoning"
         timings["generation"] = time.time() - t
 
         verification, retried, abstained = None, False, False

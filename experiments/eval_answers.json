@@ -1,20 +1,35 @@
 {
   "full_system": {
-    "exact": {
-      "faithfulness": 0.6667,
-      "latency_s": 106.0967,
-      "n_removed_claims": 0.6667,
+    "temporal": {
+      "faithfulness": 0.7333,
+      "latency_s": 31.64,
+      "multi_doc_ok": 0.3333,
+      "multi_doc_sources": 1.3333,
+      "n_removed_claims": 1.3333,
       "numeric_match": 1.0,
-      "token_f1": 0.1019,
+      "token_f1": 0.205,
       "wrong_abstention": 0.0,
       "n": 3
     },
     "ALL": {
-      "faithfulness": 0.6667,
-      "latency_s": 106.0967,
-      "n_removed_claims": 0.6667,
+      "faithfulness": 0.8042,
+      "latency_s": 33.5967,
+      "multi_doc_ok": 0.6667,
+      "multi_doc_sources": 1.6667,
+      "n_removed_claims": 1.1667,
       "numeric_match": 1.0,
-      "token_f1": 0.1019,
+      "token_f1": 0.1984,
+      "wrong_abstention": 0.0,
+      "n": 6
+    },
+    "multi_hop": {
+      "faithfulness": 0.875,
+      "latency_s": 35.5533,
+      "multi_doc_ok": 1.0,
+      "multi_doc_sources": 2,
+      "n_removed_claims": 1,
+      "numeric_match": 1.0,
+      "token_f1": 0.1917,
       "wrong_abstention": 0.0,
       "n": 3
     }
