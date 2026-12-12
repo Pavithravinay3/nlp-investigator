@@ -9,6 +9,7 @@ Usage:
     python scripts/build_index.py --no-ner        # faster, skips spaCy
     python scripts/build_index.py --file some.pdf # add a single new document
     python scripts/build_index.py --reset         # delete the store and rebuild from scratch
+    python scripts/build_index.py --reload-json   # replace the XBRL JSON documents (after a loader change)
 """
 from __future__ import annotations
 
@@ -42,6 +43,8 @@ def cached_load(path: Path, meta: dict) -> Document:
     TEXT_CACHE.mkdir(parents=True, exist_ok=True)
     key = hashlib.sha1(f"{path.name}:{path.stat().st_size}".encode()).hexdigest()[:16]
     cache = TEXT_CACHE / f"{key}.txt"
+    if path.suffix.lower() == ".json":           # cheap to parse and the loader evolves: never cached
+        return load_document(path, meta)
     if cache.exists():
         from investigator.ingestion.loaders import _doc_id
         return Document(_doc_id(path), cache.read_text(encoding="utf-8"), str(path), LOADERS[path.suffix.lower()][0], meta)
@@ -73,6 +76,7 @@ def main():
     ap.add_argument("--file")
     ap.add_argument("--no-ner", action="store_true")
     ap.add_argument("--reset", action="store_true")
+    ap.add_argument("--reload-json", action="store_true")
     args = ap.parse_args()
     cfg = yaml.safe_load((ROOT / "config.yaml").read_text())
 
@@ -80,6 +84,15 @@ def main():
         for p in [PROC / "store.db", STATE]:
             p.unlink(missing_ok=True)
     store = Store(PROC / "store.db")
+    if args.reload_json:
+        old = [r[0] for r in store.db.execute("SELECT doc_id FROM documents WHERE fmt='json'")]
+        for d in old:
+            store.db.execute("DELETE FROM entities WHERE chunk_id IN (SELECT chunk_id FROM chunks WHERE doc_id=?)", (d,))
+            store.db.execute("DELETE FROM relations WHERE chunk_id IN (SELECT chunk_id FROM chunks WHERE doc_id=?)", (d,))
+            store.db.execute("DELETE FROM chunks WHERE doc_id=?", (d,))
+            store.db.execute("DELETE FROM documents WHERE doc_id=?", (d,))
+        store.commit()
+        print(f"removed {len(old)} old XBRL documents; they are re-added below")
 
     if STATE.exists():
         state = pickle.loads(STATE.read_bytes())
@@ -122,8 +135,19 @@ def main():
             doc_type, conf = "financial_facts", 1.0
         else:
             doc_type, conf = clf.predict(doc.text)
-        chunks = chunk_document(doc.doc_id, doc.text, cfg["chunking"]["chunk_size_tokens"],
-                                cfg["chunking"]["overlap_tokens"], doc.metadata)
+        if doc.fmt == "json":
+            # one dated chunk per fiscal year, so time filters work on structured facts too
+            from investigator.ingestion.chunking import Chunk
+            from investigator.ingestion.loaders import companyfacts_blocks
+            chunks = []
+            for i, (year, end, text) in enumerate(companyfacts_blocks(Path(doc.source_path))):
+                for j, part in enumerate(chunk_document(doc.doc_id, text, cfg["chunking"]["chunk_size_tokens"],
+                                                        cfg["chunking"]["overlap_tokens"])):
+                    chunks.append(Chunk(f"{doc.doc_id}:{year}:{j}", doc.doc_id, part.text, len(chunks),
+                                        f"XBRL facts FY{year}", {**doc.metadata, "report_date": end}))
+        else:
+            chunks = chunk_document(doc.doc_id, doc.text, cfg["chunking"]["chunk_size_tokens"],
+                                    cfg["chunking"]["overlap_tokens"], doc.metadata)
         for c in chunks:
             dup = dedup.check_and_add(c.chunk_id, c.text)
             store.add_chunk(c, dup)

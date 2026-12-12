@@ -30,7 +30,8 @@ nli:
 generation:
   backend: ollama
   model: qwen2.5:3b-instruct    # Part G: compare 1.5b / 3b / 7b
-  max_context_tokens: 3000
+  max_context_tokens: 2000     # Part G: 1000 / 2000 / 3000 (latency vs quality)
+  decompose_with_llm: false    # LLM fallback decomposition costs an extra LLM call per question
   temperature: 0.0
 
 verification:

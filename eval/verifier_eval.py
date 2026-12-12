@@ -13,9 +13,13 @@ Plus optional hand-written claims in eval/verifier_claims.jsonl ({"claim","evide
 
 Reported: precision / recall / F1 for flagging UNSUPPORTED claims, overall and per error type,
 for three verifier variants (component ablation):
-  nli_only      - entailment threshold only
+  nli_only      - flag if P(entailment) < threshold
   rules_only    - number + year + entity checks only (no model)
-  combined      - what the system uses (NLI + rule checks)
+  nli_or_rules  - flag if either flags (naive combination)
+  system        - the DEPLOYED logic (verify.py): flag if NLI sees a contradiction or a rule fails;
+                  numeric claims that pass all rules are accepted even if NLI is unsure (tables);
+                  non-numeric claims still need NLI entailment
+Also reported: false_alarm_rate = share of CORRECT claims wrongly flagged.
 Usage: python eval/verifier_eval.py
 """
 from __future__ import annotations
@@ -33,7 +37,8 @@ sys.path.insert(0, str(ROOT / "eval"))
 from common import load_queries  # noqa: E402
 
 from investigator.ingestion.entities import TICKER_TO_NAME  # noqa: E402
-from investigator.reasoning.verify import _best_sentences, _entities_ok, _numbers_ok, _years_ok  # noqa: E402
+from investigator.reasoning.contradictions import _numbers  # noqa: E402
+from investigator.reasoning.verify import _best_sentences, _entities_ok, _metric_ok, _numbers_ok, _years_ok  # noqa: E402
 
 COMPANIES = ["NVIDIA", "AMD", "Intel", "Microsoft", "Apple"]
 random.seed(7)
@@ -109,25 +114,29 @@ def main():
         prem = _best_sentences(it["claim"], [it["evidence"]]) or [it["evidence"]]
         probs = nli.predict([(p, it["claim"]) for p in prem])
         ent = max(p.get("entailment", 0) for p in probs)
+        con = max(p.get("contradiction", 0) for p in probs)
         nli_flag = ent < thr
         ev, filers = [it["evidence"]], {it.get("filer", "")} - {""}
         rule_flag = (not _numbers_ok(it["claim"], ev) or not _years_ok(it["claim"], ev)
                      or not _entities_ok(it["claim"], ev, filers))
+        numeric_ok = bool(_numbers(it["claim"])) and _metric_ok(it["claim"], ev)
+        system_flag = (con >= thr and con > ent) or rule_flag or (ent < thr and not numeric_ok)
         gold = it["label"] == "unsupported"
-        for name, flag in (("nli_only", nli_flag), ("rules_only", rule_flag), ("combined", nli_flag or rule_flag)):
-            variants[name].append((gold, flag))
+        for name, flag in (("nli_only", nli_flag), ("rules_only", rule_flag),
+                           ("nli_or_rules", nli_flag or rule_flag), ("system", system_flag)):
+            variants[name].append((gold, flag, it["type"]))
             if it["type"] != "original":
                 per_type[name][it["type"]].append((gold, flag))
-        # false-alarm rate on correct claims is in precision (originals are the negatives)
-    res = {"n_claims": len(items), "nli_model": nli.name, "threshold": thr}
-    originals = [(g, f) for (g, f), it in zip(variants["combined"], items) if it["type"] == "original"]
-    for name, pairs in variants.items():
+    res = {"n_claims": len(items), "n_correct_claims": sum(i["label"] == "supported" for i in items),
+           "nli_model": nli.name, "threshold": thr}
+    for name, triples in variants.items():
+        pairs = [(g, f) for g, f, _ in triples]
         res[name] = prf(pairs)
-        # per error type: recall (how many of this error type were caught)
+        correct = [f for g, f, _ in triples if not g]
+        res[name]["false_alarm_rate"] = round(sum(correct) / len(correct), 3) if correct else None
         res[name]["recall_by_error_type"] = {t: prf(p)["recall"] for t, p in per_type[name].items()}
-        print(name, res[name])
-    res["combined"]["false_alarm_rate_on_correct_claims"] = round(
-        sum(f for _, f in originals) / len(originals), 3) if originals else None
+        print(f"{name:13} P={res[name]['precision']:.3f} R={res[name]['recall']:.3f} F1={res[name]['f1']:.3f} "
+              f"false_alarms={res[name]['false_alarm_rate']:.3f}  by error: {res[name]['recall_by_error_type']}")
     (ROOT / "experiments").mkdir(exist_ok=True)
     (ROOT / "experiments" / "verifier_eval.json").write_text(json.dumps(res, indent=2))
     print("Saved experiments/verifier_eval.json")

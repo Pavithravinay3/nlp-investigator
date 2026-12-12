@@ -10,9 +10,10 @@ Flow (Requirements B, D, E, F):
   3. merge + deduplicate evidence, remember which sub-question it serves
   4. detect conflicting evidence and classify it                     (E)
   5. generate an answer with facts / inferences / missing / uncertainty + citations (E)
-  6. verify every claim (NLI + numbers + coverage)                   (F)
-     -> if too few claims are supported: retrieve more and regenerate once
-     -> if still too few: ABSTAIN (only verified claims are shown)
+  6. verify every claim (NLI + rules + coverage)                     (F)
+     -> unverified / off-topic claims are removed (faithfulness = share that survived)
+     -> if NO sub-question is answered by a verified claim: retrieve twice the evidence, regenerate once
+     -> if still nothing is answered: ABSTAIN
 Every step is timed (Part G runtime measurements).
 
 Switches for the ablation study: use_decomposition, use_verifier, strategy.
@@ -70,8 +71,8 @@ class Investigator:
             use_decomposition: bool = True, use_verifier: bool = True) -> dict:
         k = k or self.cfg["retrieval"]["top_k"]
         t, timings = time.time(), {}
-        subs = decompose(question, self.llm if getattr(self.llm, "available", False) else None) \
-            if use_decomposition else [SubQuery(question)]
+        use_llm = getattr(self.llm, "available", False) and self.cfg["generation"].get("decompose_with_llm", False)
+        subs = decompose(question, self.llm if use_llm else None) if use_decomposition else [SubQuery(question)]
         timings["decompose"] = time.time() - t
 
         t = time.time()
@@ -93,13 +94,17 @@ class Investigator:
             vcfg = self.cfg["verification"]
             t = time.time()
             verification = verify(answer, evidence, subs, self.nli, self.cfg["nli"]["entail_threshold"])
-            if verification["supported_ratio"] < vcfg["min_supported_claim_ratio"] and vcfg["max_extra_retrieval_rounds"] > 0:
-                retried = True                                   # second round: twice the evidence
+            answered = lambda v: any(c["covered"] for c in v["coverage"])          # noqa: E731
+            if not answered(verification) and vcfg["max_extra_retrieval_rounds"] > 0:
+                retried = True                     # nothing verified answers the question: twice the evidence, once
                 evidence, _ = self._retrieve(subs, strategy, k * 2)
                 answer = generate(question, subs, evidence, self.llm, g["max_context_tokens"])
                 verification = verify(answer, evidence, subs, self.nli, self.cfg["nli"]["entail_threshold"])
+            abstained = not answered(verification)
             if verification["supported_ratio"] < vcfg["min_supported_claim_ratio"]:
-                abstained = True
+                answer["uncertainty"] = (answer.get("uncertainty") or "") + (
+                    f" Only {verification['supported_ratio']:.0%} of the generated claims could be verified; "
+                    "unverified claims were removed.")
             # only verified claims stay in facts / inferences
             keep = {(r["kind"], r["claim"]) for r in verification["claims"] if r["status"] == "supported"}
             answer["unverified"] = [r for r in verification["claims"] if r["status"] != "supported"]

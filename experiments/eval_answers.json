@@ -1,0 +1,26 @@
+{
+  "full_system": {
+    "exact": {
+      "faithfulness": 0.6667,
+      "latency_s": 106.0967,
+      "n_removed_claims": 0.6667,
+      "numeric_match": 1.0,
+      "token_f1": 0.1019,
+      "wrong_abstention": 0.0,
+      "n": 3
+    },
+    "ALL": {
+      "faithfulness": 0.6667,
+      "latency_s": 106.0967,
+      "n_removed_claims": 0.6667,
+      "numeric_match": 1.0,
+      "token_f1": 0.1019,
+      "wrong_abstention": 0.0,
+      "n": 3
+    }
+  },
+  "_models": {
+    "nli": "cross-encoder/nli-distilroberta-base",
+    "llm": "qwen2.5:3b-instruct"
+  }
+}

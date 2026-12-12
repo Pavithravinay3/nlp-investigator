@@ -20,8 +20,9 @@ from ..retrieval.bm25 import tokenize
 
 SYSTEM = ("You are a careful financial analyst. Use ONLY the evidence provided. Never use outside knowledge. "
           "Every claim must cite evidence ids like [E2]. If the evidence does not answer part of the question, "
-          "say so under 'missing' instead of guessing. Pay attention to fiscal years, quarters, segments "
-          "and GAAP vs non-GAAP. Answer in JSON only.")
+          "say so under 'missing' instead of guessing. Answer exactly the company, metric and period that is asked: "
+          "for a 'fiscal year' question use the annual figure, never a quarterly one; do not report other "
+          "metrics or other companies. Pay attention to segments and GAAP vs non-GAAP. Answer in JSON only.")
 
 TEMPLATE = """Question: {question}
 

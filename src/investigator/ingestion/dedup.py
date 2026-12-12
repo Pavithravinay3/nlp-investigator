@@ -56,6 +56,10 @@ class Deduplicator:
     def check_and_add(self, item_id: str, text: str) -> dict:
         """Returns {'status': 'new'|'exact'|'near', 'of': other_id|None, 'similarity': float}.
         Incremental: every call adds to the index, nothing is rebuilt."""
+        if item_id in self.minhashes:                      # re-ingesting the same chunk id: replace it
+            self.lsh.remove(item_id)
+            del self.minhashes[item_id]
+            self.exact = {k: v for k, v in self.exact.items() if v != item_id}
         h = hashlib.sha1(normalise(text).encode("utf-8")).hexdigest()
         if h in self.exact:
             return {"status": "exact", "of": self.exact[h], "similarity": 1.0}

@@ -139,6 +139,11 @@ class RetrievalEngine:
         elif strategy == "hybrid":
             hits = self._rrf({"bm25": self._bm25(query, pool, only), "dense": self._dense(query, pool, only)}, {}, pool)
         else:  # auto
+            filers = [c for c in plan.entities if c in TICKER_TO_NAME.values()]
+            if only is None and len(filers) == 1 and len(plan.entities) == 1:
+                # exactly one of the five filers is named -> its own filings answer the question
+                only = self._allowed_by_company(filers[0])
+                plan.reasons.append(f"one company named ({filers[0]}) -> only its filings are searched")
             allowed = self._allowed_by_time(plan)
             if allowed is not None and not allowed:
                 plan.reasons.append(f"no documents for {sorted(plan.years)} -> time filter dropped (possible missing info)")

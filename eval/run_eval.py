@@ -20,7 +20,8 @@ Metrics
     nDCG@k  - graded ranking quality, normalised to the ideal ranking
     evidence_recall@k - share of the gold evidence items found (matters for multi-doc questions)
   Answers:
-    numeric_match - all numbers of the reference answer appear in the generated answer (exact questions)
+    numeric_match - every reference value appears in the generated answer, compared by VALUE
+                    (scale- and format-independent, 0.3% tolerance for rounding)
     token_f1      - word overlap with the reference answer
     faithfulness  - share of generated claims the verifier marked as supported
     abstention    - for unanswerable questions: did the system abstain / give no facts?
@@ -42,7 +43,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "eval"))
 from common import (answer_text, is_answer_bearing, is_relevant, load_queries, numbers_in,  # noqa: E402
-                    ranking_metrics, token_f1)
+                    ranking_metrics, reference_values, token_f1)
 
 EXP = ROOT / "experiments"
 
@@ -106,10 +107,13 @@ def score_answer(q, r):
     else:
         m["wrong_abstention"] = float(r["abstained"] and not gave_facts)
         m["token_f1"] = token_f1(text, q["reference_answer"])
-        ref_nums = numbers_in(q["reference_answer"])
-        if ref_nums and q["type"] in ("exact", "temporal", "multi_hop"):
-            got = numbers_in(text)
-            m["numeric_match"] = float(all(any(g.startswith(n[:3]) for g in got) for n in ref_nums))
+        ref_vals = reference_values(q["reference_answer"])
+        if ref_vals and q["type"] in ("exact", "temporal", "multi_hop"):
+            # value-based: '31,370,000,000 USD', '31,370' (table, millions) and '$31.4 billion' all equal $31.37 billion
+            from investigator.reasoning.contradictions import _numbers
+            from investigator.reasoning.verify import _match
+            got = [v for v, u in _numbers(text) if u == "abs"]
+            m["numeric_match"] = float(all(any(_match(g, r, 0.003) for g in got) for r in ref_vals))
         if q.get("requires_multi_doc"):
             ev = r["evidence"]
             used = set()
